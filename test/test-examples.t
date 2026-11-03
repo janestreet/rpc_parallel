@@ -142,6 +142,48 @@
   "No zombies"
   "No zombies"
 
+  $ mkdir graceful-shutdown
+  $ run test/propagate_shutdown_to_workers.exe "$PWD/graceful-shutdown"
+  $ cat graceful-shutdown/events
+  shutdown-started
+  shutdown-finished
+  exit-status: (Yes (Exit 0))
+
+# The worker's shutdown handler never finishes. The master's 0.5-second shutdown timeout
+# must still let the master exit before this outer timeout expires.
+  $ mkdir wedged-shutdown
+  $ timeout 1.5s "$rpc_parallel_base/test/propagate_shutdown_to_workers.exe" -hang-at-shutdown "$PWD/wedged-shutdown" >/dev/null 2>&1 && echo "master exited"
+  master exited
+  $ cat wedged-shutdown/events
+  shutdown-started
+  $ sleep 2
+
+# A raw SIGTERM to a worker runs its [Shutdown.at_shutdown] handler, and the process still
+# dies with the signal afterwards.
+  $ mkdir worker-sigterm
+  $ run test/worker_sigterm.exe "$PWD/worker-sigterm"
+  $ cat worker-sigterm/events
+  shutdown-started
+  shutdown-finished
+  exit-status: (Yes (Signal sigterm))
+
+# A raw SIGTERM to a master. Signals are only managed by Async once the master has
+# started its Rpc server (i.e. spawned a worker), otherwise it dies immediately.
+  $ mkdir master-sigterm-no-worker
+  $ run test/master_sigterm.exe "$PWD/master-sigterm-no-worker"
+  $ cat master-sigterm-no-worker/events
+  cat: master-sigterm-no-worker/events: No such file or directory
+  [1]
+
+# Once a worker has been spawned, SIGTERM runs the master's [Shutdown.at_shutdown] handler,
+# and the process still dies with the signal afterwards.
+  $ mkdir master-sigterm-with-worker
+  $ run test/master_sigterm.exe -spawn-worker "$PWD/master-sigterm-with-worker"
+  $ cat master-sigterm-with-worker/events
+  shutdown-started
+  shutdown-finished
+  exit-status: (Yes (Signal sigterm))
+
 # Treat this test specially because it removes the exe momentarily. This causes
 # jenga to loop (rebuilding the exe then rerunning the test)
   $ cp $rpc_parallel_base/test/remove_running_executable.exe /tmp

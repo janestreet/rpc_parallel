@@ -23,3 +23,7 @@ let wrap t ~f ~env ~worker_command_args ~wrap =
 ;;
 
 let run t ~env ~worker_command_args = t ~env ~worker_command_args ~wrap:Fn.id
+
+module Expert = struct
+  let create launch = launch
+end

@@ -10,6 +10,7 @@ val start_app
   -> ?rpc_buffer_age_limit:Writer.buffer_age_limit
   -> ?rpc_handshake_timeout:Time_float.Span.t
   -> ?rpc_heartbeat_config:Rpc.Connection.Heartbeat_config.t
+  -> ?propagate_shutdown_to_workers:Time_ns.Span.t
   -> ?when_parsing_succeeds:(unit -> unit)
   -> ?add_validate_parsing_flag:bool
   -> krb_mode:Mode.t
@@ -31,6 +32,7 @@ module Expert : sig
     -> ?rpc_buffer_age_limit:Writer.buffer_age_limit
     -> ?rpc_handshake_timeout:Time_float.Span.t
     -> ?rpc_heartbeat_config:Rpc.Connection.Heartbeat_config.t
+    -> ?propagate_shutdown_to_workers:Time_ns.Span.t
     -> ?pass_name:bool (** default: true *)
     -> krb_mode:Mode.t
     -> worker_command_args:string list

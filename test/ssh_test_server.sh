@@ -163,7 +163,7 @@ if [[ "\$found_host" == "true" ]] && [[ "\$hostname" != "localhost" ]] && [[ "\$
   exit 1
 fi
 
-extra_args=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentityFile="\$identity" -o IdentitiesOnly=yes -o LogLevel=ERROR -p "\$port")
+extra_args=(-F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentityFile="\$identity" -o IdentitiesOnly=yes -o LogLevel=ERROR -p "\$port")
 
 exec /usr/bin/ssh "\${extra_args[@]}" "\${new_args[@]}"
 EOF
@@ -190,7 +190,7 @@ for arg in "\$@"; do
   esac
 done
 
-extra_args=(-o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentityFile="\$identity" -o IdentitiesOnly=yes -o LogLevel=ERROR -P "\$port")
+extra_args=(-F /dev/null -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null -o IdentityFile="\$identity" -o IdentitiesOnly=yes -o LogLevel=ERROR -P "\$port")
 
 exec /usr/bin/scp "\${extra_args[@]}" "\$@"
 EOF

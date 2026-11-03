@@ -10,6 +10,7 @@ val start_app
   -> ?rpc_buffer_age_limit:Writer.buffer_age_limit
   -> ?rpc_handshake_timeout:Time_float.Span.t
   -> ?rpc_heartbeat_config:Rpc.Connection.Heartbeat_config.t
+  -> ?propagate_shutdown_to_workers:Time_ns.Span.t
   -> ?when_parsing_succeeds:(unit -> unit)
   -> ?complete_subcommands:
        (path:string list -> part:string -> string list list -> string list option)
@@ -31,6 +32,7 @@ module Expert : sig
     -> ?rpc_buffer_age_limit:Writer.buffer_age_limit
     -> ?rpc_handshake_timeout:Time_float.Span.t
     -> ?rpc_heartbeat_config:Rpc.Connection.Heartbeat_config.t
+    -> ?propagate_shutdown_to_workers:Time_ns.Span.t
     -> ?pass_name:bool (** default: true *)
     -> local_or_remote:Local_or_remote.t
     -> worker_command_args:string list

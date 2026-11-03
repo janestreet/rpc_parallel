@@ -83,6 +83,21 @@ exceptions in multiple ways:
 - If =redirect_stderr= specifies a file, the worker will also write its
   exception to that file before shutting down.
 
+* Notifying workers when the master shuts down
+
+By default, workers spawned with =~shutdown_on:Heartbeater_connection_timeout=
+discover that a cleanly exiting master is gone when their heartbeater
+connection to the master closes, at which point they shut down abruptly (exit
+254) rather than running a clean shutdown.
+
+Pass =propagate_shutdown_to_workers= to =start_app= or
+=Expert.start_master_server_exn= for the master to send a shutdown rpc to those
+workers over their existing heartbeater connections and wait (up to the given
+timeout) for the workers to exit. This is best-effort; the master will still
+exit even if there are issues shutting down workers. Workers spawned with other
+=shutdown_on= modes don't couple their lifetime to the master's and are not
+notified.
+
 * Dealing with long async cycles
 
 Long async cycles can cause the connections to your workers to close.
