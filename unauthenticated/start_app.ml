@@ -13,6 +13,7 @@ let start_app
   ?rpc_buffer_age_limit
   ?rpc_handshake_timeout
   ?rpc_heartbeat_config
+  ?propagate_shutdown_to_workers
   ?when_parsing_succeeds
   ?complete_subcommands
   ?add_validate_parsing_flag
@@ -25,6 +26,7 @@ let start_app
     ?rpc_buffer_age_limit
     ?rpc_handshake_timeout
     ?rpc_heartbeat_config
+    ?propagate_shutdown_to_workers
     ?when_parsing_succeeds
     ?complete_subcommands
     ?add_validate_parsing_flag
@@ -47,6 +49,7 @@ module Expert = struct
     ?rpc_buffer_age_limit
     ?rpc_handshake_timeout
     ?rpc_heartbeat_config
+    ?propagate_shutdown_to_workers
     ?pass_name
     ~local_or_remote
     =
@@ -55,6 +58,7 @@ module Expert = struct
       ?rpc_buffer_age_limit
       ?rpc_handshake_timeout
       ?rpc_heartbeat_config
+      ?propagate_shutdown_to_workers
       ?pass_name
       (backend_and_settings local_or_remote)
   ;;

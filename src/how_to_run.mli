@@ -22,3 +22,15 @@ val run
   -> env:(string * string) list
   -> worker_command_args:string list
   -> Process.t Or_error.t Deferred.t
+
+module Expert : sig
+  (** Expert users only: launch workers with a mechanism of your own, e.g. one that
+      [local] and [remote] can't express. It must behave like [local] does, including
+      running the same executable as the master. *)
+  val create
+    :  (env:(string * string) list
+        -> worker_command_args:string list
+        -> wrap:(Prog_and_args.t -> Prog_and_args.t)
+        -> Process.t Or_error.t Deferred.t)
+    -> t
+end

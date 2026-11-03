@@ -12,6 +12,7 @@ let start_app
   ?rpc_buffer_age_limit
   ?rpc_handshake_timeout
   ?rpc_heartbeat_config
+  ?propagate_shutdown_to_workers
   ?when_parsing_succeeds
   ?add_validate_parsing_flag
   ~krb_mode
@@ -22,6 +23,7 @@ let start_app
     ?rpc_buffer_age_limit
     ?rpc_handshake_timeout
     ?rpc_heartbeat_config
+    ?propagate_shutdown_to_workers
     ?when_parsing_succeeds
     ?add_validate_parsing_flag
     (backend_and_settings krb_mode)
@@ -40,6 +42,7 @@ module Expert = struct
     ?rpc_buffer_age_limit
     ?rpc_handshake_timeout
     ?rpc_heartbeat_config
+    ?propagate_shutdown_to_workers
     ?pass_name
     ~krb_mode
     ~worker_command_args
@@ -50,6 +53,7 @@ module Expert = struct
       ?rpc_buffer_age_limit
       ?rpc_handshake_timeout
       ?rpc_heartbeat_config
+      ?propagate_shutdown_to_workers
       ?pass_name
       (backend_and_settings krb_mode)
       ~worker_command_args

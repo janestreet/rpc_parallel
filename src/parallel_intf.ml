@@ -666,6 +666,15 @@ module type Parallel = sig
       to alter the rpc defaults. These rpc settings will be used for all connections. This
       can be useful if you have long async jobs.
 
+      [propagate_shutdown_to_workers] tells the master to notify the live workers it
+      spawned with [~shutdown_on:Heartbeater_connection_timeout] when a shutdown begins
+      (so they shut down cleanly, rather than noticing a lost heartbeater connection
+      later), then to wait for up to the given timeout for those workers' heartbeater
+      connections to close. The notification is sent over each worker's existing
+      heartbeater connection. This is best-effort; failures or timeouts do not prevent
+      master shutdown. Workers spawned with other [shutdown_on] modes don't couple their
+      lifetime to the master's and are not notified.
+
       [when_parsing_succeeds] and [complete_subcommands] will be passed to [Command.run]
       in the master process. *)
   val start_app
@@ -673,6 +682,7 @@ module type Parallel = sig
     -> ?rpc_buffer_age_limit:Writer.buffer_age_limit
     -> ?rpc_handshake_timeout:Time_float.Span.t
     -> ?rpc_heartbeat_config:Rpc.Connection.Heartbeat_config.t
+    -> ?propagate_shutdown_to_workers:Time_ns.Span.t
     -> ?when_parsing_succeeds:(unit -> unit)
     -> ?complete_subcommands:
          (path:string list -> part:string -> string list list -> string list option)
@@ -738,6 +748,7 @@ module type Parallel = sig
       -> ?rpc_buffer_age_limit:Writer.buffer_age_limit
       -> ?rpc_handshake_timeout:Time_float.Span.t
       -> ?rpc_heartbeat_config:Rpc.Connection.Heartbeat_config.t
+      -> ?propagate_shutdown_to_workers:Time_ns.Span.t
       -> ?pass_name:bool (** default: true *)
       -> Backend_and_settings.t
          (** Use rpc_parallel_krb or rpc_parallel_unauthenticated to avoid having to
@@ -786,9 +797,13 @@ module type Parallel = sig
         this process (if the process should daemonize). This includes redirecting stdout
         and stderr according to [redirect_stdout] and [redirect_stderr]. All writes to
         stdout before this job runs are blackholed. All writes to stderr before this job
-        runs are redirected to the spawning process's stderr. *)
+        runs are redirected to the spawning process's stderr.
+
+        [propagate_shutdown_to_workers] is as documented for [start_app]. It is relevant
+        when this worker is itself a master, i.e. it spawns workers of its own. *)
     val start_worker_server_exn
-      :  (module Backend)
+      :  ?propagate_shutdown_to_workers:Time_ns.Span.t
+      -> (module Backend)
          (** Use rpc_parallel_krb or rpc_parallel_unauthenticated to avoid having to
              manually construct a custom Backend *)
       -> Worker_env.t

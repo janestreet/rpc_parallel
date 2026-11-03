@@ -59,6 +59,17 @@ end
 (* Functions that are implemented by all workers *)
 module Shutdown_rpc = struct
   let rpc = Rpc.One_way.create ~name:"shutdown_rpc" ~version:0 ~bin_msg:Unit.bin_t
+
+  (* Served both on workers' main rpc servers (see [Make.shutdown_impl]) and on the
+     worker's client side of the heartbeater connection (see [Heartbeater_master]). *)
+  let implementation =
+    Rpc.One_way.implement
+      rpc
+      (fun () () ->
+        [%log.info_string "Rpc_parallel: Got shutdown rpc... Shutting down."];
+        Shutdown.shutdown 0)
+      ~on_exception:Close_connection
+  ;;
 end
 
 module Close_server_rpc = struct
@@ -797,6 +808,13 @@ let start_server
   ~implementations
   ~initial_connection_state
   =
+  (* Make SIGINT/SIGTERM go through Async shutdown so that [Shutdown.at_shutdown] handlers
+     run. Handlers registered with [Signal.handle] take precedence over this.
+
+     We do this here rather than in [start_app] because the Async handler only records the
+     signal for the scheduler to act on. A non-Async subcommand never runs the scheduler,
+     so it would ignore SIGINT/SIGTERM entirely. Here we know the scheduler is running. *)
+  Signal.manage_by_async [ Signal.int; Signal.term ];
   let { Rpc_settings.max_message_size
       ; buffer_age_limit
       ; handshake_timeout
@@ -825,58 +843,6 @@ let start_server
   return { Server_with_rpc_settings.server; rpc_settings }
 ;;
 
-module Heartbeater_master : sig
-  type t [@@deriving bin_io]
-
-  val create
-    :  host_and_port:Host_and_port.t
-    -> rpc_settings:Rpc_settings.t
-    -> backend_settings:Backend.Settings.t
-    -> t
-
-  val connect_and_shutdown_on_disconnect_exn : t -> [ `Connected ] Deferred.t
-end = struct
-  type t =
-    { host_and_port : Host_and_port.t
-    ; rpc_settings : Rpc_settings.t
-    ; backend_settings : Backend.Settings.t
-    }
-  [@@deriving bin_io]
-
-  let create ~host_and_port ~rpc_settings ~backend_settings =
-    { host_and_port; rpc_settings; backend_settings }
-  ;;
-
-  let connect_and_wait_for_disconnect_exn
-    { host_and_port; rpc_settings; backend_settings }
-    =
-    match%map
-      rpc_connection_client
-        backend_settings
-        ~rpc_settings
-        (Tcp.Where_to_connect.of_host_and_port host_and_port)
-    with
-    | Error e -> raise (Error.to_exn e)
-    | Ok conn ->
-      `Connected
-        (let%map reason = Rpc.Connection.close_reason ~on_close:`finished conn in
-         `Disconnected reason)
-  ;;
-
-  let connect_and_shutdown_on_disconnect_exn heartbeater =
-    let%bind (`Connected wait_for_disconnect) =
-      connect_and_wait_for_disconnect_exn heartbeater
-    in
-    (wait_for_disconnect
-     >>> fun (`Disconnected reason) ->
-     [%log.error
-       "Rpc_parallel: Heartbeater with master lost connection... Shutting down."
-         (reason : Info.Portable.t)];
-     Shutdown.shutdown 254);
-    return `Connected
-  ;;
-end
-
 (* All global state that is needed for a process to act as a master *)
 type master_state =
   { (* The [Host_and_port.t] corresponding to one's own master Rpc server. *)
@@ -886,6 +852,16 @@ type master_state =
   ; backend_settings : Backend.Settings.t
       (* Used to facilitate timeout of connecting to a spawned worker *)
   ; pending : Host_and_port.t Ivar.t Worker_id.Table.t
+      (* Heartbeater connections from workers this process spawned with
+         [~shutdown_on:Heartbeater_connection_timeout], used by
+         [propagate_shutdown_to_workers] to notify those workers when this process shuts
+         down. Entries are removed when the connection closes (i.e. when the worker dies).
+         We intentionally omit workers with other [shutdown_on] modes, as only
+         heartbeater-connection workers exit with unclean exit code when the master shuts
+         down. *)
+  ; heartbeater_connections : Rpc.Connection.t Worker_id.Table.t
+      (* Whether to notify live workers at shutdown, and how long to wait for them to die. *)
+  ; propagate_shutdown_to_workers : Time_ns.Span.t option
       (* Arguments used when spawning a new worker. *)
   ; worker_command_args : Worker_command_args.t
       (* Callbacks for spawned worker exceptions along with the monitor that was current
@@ -921,6 +897,23 @@ let get_state_exn () =
 let get_master_state_exn () = (get_state_exn ()).as_master
 let get_worker_state_exn () = (get_state_exn ()).as_worker
 
+let shutdown_live_workers master_state =
+  Hashtbl.to_alist master_state.heartbeater_connections
+  |> Deferred.List.iter ~how:`Parallel ~f:(fun (worker_id, connection) ->
+    match Rpc.One_way.dispatch Shutdown_rpc.rpc connection () with
+    | Ok () ->
+      (* This could hang but we have an overall timeout on [shutdown_live_workers]. *)
+      Rpc.Connection.close_finished connection
+    | Error error ->
+      [%log.info
+        "Rpc_parallel: Failed to notify worker during master shutdown"
+          (worker_id : Worker_id.t)
+          (error : Error.t)];
+      (* Closing the heartbeater connection also causes the worker to shut down (that is
+         the heartbeater's job), just less gracefully. *)
+      Rpc.Connection.close connection)
+;;
+
 (* Rpcs implemented by master *)
 module Register_rpc = struct
   type t = Worker_id.t * Host_and_port.t [@@deriving bin_io]
@@ -941,7 +934,7 @@ module Register_rpc = struct
   ;;
 
   let implementation =
-    Rpc.Rpc.implement rpc (fun () (id, worker_hp) ->
+    Rpc.Rpc.implement rpc (fun (_ : Rpc.Connection.t) (id, worker_hp) ->
       let global_state = get_master_state_exn () in
       match Hashtbl.find global_state.pending id with
       | None ->
@@ -971,7 +964,7 @@ module Handle_exn_rpc = struct
   ;;
 
   let implementation =
-    Rpc.Rpc.implement rpc (fun () { id; name; error } ->
+    Rpc.Rpc.implement rpc (fun (_ : Rpc.Connection.t) { id; name; error } ->
       let global_state = get_master_state_exn () in
       let on_failure, monitor = Hashtbl.find_exn global_state.on_failures id in
       let name = Option.value ~default:(Worker_id.to_string id) name in
@@ -983,21 +976,158 @@ module Handle_exn_rpc = struct
   ;;
 end
 
+module Register_heartbeater_rpc = struct
+  let rpc =
+    Rpc.One_way.create
+      ~name:"register_heartbeater_rpc"
+      ~version:0
+      ~bin_msg:Worker_id.bin_t
+  ;;
+
+  (* Dispatched by a spawned worker over its heartbeater connection (see
+     [Heartbeater_master]) so that the master can use that connection to notify the worker
+     when the master shuts down (see [propagate_shutdown_to_workers]). *)
+  let implementation =
+    Rpc.One_way.implement
+      rpc
+      (fun connection worker_id ->
+        let global_state = get_master_state_exn () in
+        Hashtbl.set global_state.heartbeater_connections ~key:worker_id ~data:connection;
+        Rpc.Connection.close_finished connection
+        >>> fun () ->
+        (* No other connection should have been registered for the same worker ID, but we
+           avoid cleaning up state that doesn't belong to "this" connection in that case
+           anyway. *)
+        match Hashtbl.find global_state.heartbeater_connections worker_id with
+        | Some stored_connection when phys_equal stored_connection connection ->
+          Hashtbl.remove global_state.heartbeater_connections worker_id
+        | Some (_ : Rpc.Connection.t) | None -> ())
+      ~on_exception:Close_connection
+  ;;
+end
+
+module Heartbeater_master : sig
+  type t [@@deriving bin_io]
+
+  val create
+    :  host_and_port:Host_and_port.t
+    -> rpc_settings:Rpc_settings.t
+    -> backend_settings:Backend.Settings.t
+    -> master_notifies_on_shutdown:bool
+    -> t
+
+  val connect_and_shutdown_on_disconnect_exn
+    :  t
+    -> worker_id:Worker_id.t
+    -> [ `Connected ] Deferred.t
+end = struct
+  type t =
+    { host_and_port : Host_and_port.t
+    ; rpc_settings : Rpc_settings.t
+    ; backend_settings : Backend.Settings.t
+    ; master_notifies_on_shutdown : bool
+    }
+  [@@deriving bin_io]
+
+  let create ~host_and_port ~rpc_settings ~backend_settings ~master_notifies_on_shutdown =
+    { host_and_port; rpc_settings; backend_settings; master_notifies_on_shutdown }
+  ;;
+
+  (* Served on the worker's side of the heartbeater connection so that a master with
+     [propagate_shutdown_to_workers] enabled can tell us to shut down. *)
+  let client_implementations : Rpc.Connection.Client_implementations.t =
+    T
+      { connection_state = const ()
+      ; implementations =
+          Rpc.Implementations.create_exn
+            ~implementations:[ Shutdown_rpc.implementation ]
+            ~on_unknown_rpc:`Close_connection
+            ~on_exception:Log_on_background_exn
+      }
+  ;;
+
+  let connect_and_wait_for_disconnect_exn
+    { host_and_port; rpc_settings; backend_settings; master_notifies_on_shutdown }
+    ~worker_id
+    =
+    match%map
+      rpc_connection_client
+        backend_settings
+        ~rpc_settings
+        ?implementations:
+          (if master_notifies_on_shutdown then Some client_implementations else None)
+        (Tcp.Where_to_connect.of_host_and_port host_and_port)
+    with
+    | Error e -> raise (Error.to_exn e)
+    | Ok conn ->
+      if master_notifies_on_shutdown
+      then (
+        match Rpc.One_way.dispatch Register_heartbeater_rpc.rpc conn worker_id with
+        | Ok () -> ()
+        | Error error ->
+          (* Best-effort: the worker still shuts down when the connection closes, it just
+             won't get the graceful nudge first. *)
+          [%log.info
+            "Rpc_parallel: Failed to register heartbeater connection with master"
+              (error : Error.t)]);
+      `Connected
+        (let%map reason = Rpc.Connection.close_reason ~on_close:`finished conn in
+         `Disconnected reason)
+  ;;
+
+  let connect_and_shutdown_on_disconnect_exn heartbeater ~worker_id =
+    let%bind (`Connected wait_for_disconnect) =
+      connect_and_wait_for_disconnect_exn heartbeater ~worker_id
+    in
+    (wait_for_disconnect
+     >>> fun (`Disconnected reason) ->
+     match Shutdown.is_shutting_down () with
+     | true ->
+       (* We were already signaled to shut down, so don't introduce a new unclean exit *)
+       ()
+     | false ->
+       [%log.error
+         "Rpc_parallel: Heartbeater with master lost connection... Shutting down."
+           (reason : Info.Portable.t)];
+       Shutdown.shutdown 254);
+    return `Connected
+  ;;
+end
+
 (* In order to spawn other workers, you must have an rpc server implementing
-   [Register_rpc] and [Handle_exn_rpc] *)
+   [Register_rpc], [Handle_exn_rpc] and [Register_heartbeater_rpc] *)
 let master_implementations =
-  [ Register_rpc.implementation; Handle_exn_rpc.implementation ]
+  [ Register_rpc.implementation
+  ; Handle_exn_rpc.implementation
+  ; Register_heartbeater_rpc.implementation
+  ]
+;;
+
+let register_shutdown_propagation master_state ~timeout =
+  Shutdown.at_shutdown (fun () ->
+    match%map Clock_ns.with_timeout timeout (shutdown_live_workers master_state) with
+    | `Result () -> ()
+    | `Timeout ->
+      [%log.warn
+        "Rpc_parallel: Timed out waiting for workers during master shutdown"
+          (timeout : Time_ns.Span.t)])
 ;;
 
 (* Setup some global state necessary to act as a master (i.e. spawn workers). This
    includes starting an Rpc server with [master_implementations] *)
-let init_master_state backend_and_settings ~rpc_settings ~worker_command_args =
+let init_master_state
+  ?propagate_shutdown_to_workers
+  backend_and_settings
+  ~rpc_settings
+  ~worker_command_args
+  =
   let backend_settings = Backend.set_once_and_get_settings backend_and_settings in
   match Set_once.get global_state with
   | Some _state -> failwith "Master state must not be set up twice"
   | None ->
     (* Use [size:1] so there is minimal top-level overhead linking with Rpc_parallel *)
     let pending = Worker_id.Table.create ~size:1 () in
+    let heartbeater_connections = Worker_id.Table.create ~size:1 () in
     let on_failures = Worker_id.Table.create ~size:1 () in
     let my_worker_servers = Worker_id.Table.create ~size:1 () in
     (* Lazily start our master rpc server *)
@@ -1009,7 +1139,7 @@ let init_master_state backend_and_settings ~rpc_settings ~worker_command_args =
             ~rpc_settings
             ~where_to_listen:Tcp.Where_to_listen.of_port_chosen_by_os
             ~implementations:master_implementations
-            ~initial_connection_state:(fun _ _ -> ())
+            ~initial_connection_state:(fun _address connection -> connection)
         in
         Host_and_port.create
           ~host:(Unix.gethostname ())
@@ -1020,12 +1150,16 @@ let init_master_state backend_and_settings ~rpc_settings ~worker_command_args =
       ; app_rpc_settings = rpc_settings
       ; backend_settings
       ; pending
+      ; heartbeater_connections
+      ; propagate_shutdown_to_workers
       ; worker_command_args
       ; on_failures
       }
     in
     let as_worker = { my_worker_servers; initialized = Set_once.create () } in
-    Set_once.set_exn global_state { as_master; as_worker }
+    Set_once.set_exn global_state { as_master; as_worker };
+    Option.iter propagate_shutdown_to_workers ~f:(fun timeout ->
+      register_shutdown_propagation as_master ~timeout)
 ;;
 
 module Make (S : Worker_spec) = struct
@@ -1632,6 +1766,8 @@ module Make (S : Worker_spec) = struct
                 ~host_and_port:master_server
                 ~rpc_settings:global_state.app_rpc_settings
                 ~backend_settings:global_state.backend_settings
+                ~master_notifies_on_shutdown:
+                  (Option.is_some global_state.propagate_shutdown_to_workers)
             in
             let worker_shutdown_on = worker_shutdown_on ~heartbeater_master in
             Rpc.Rpc.dispatch
@@ -2125,6 +2261,7 @@ module Make (S : Worker_spec) = struct
                  let%map `Connected =
                    Heartbeater_master.connect_and_shutdown_on_disconnect_exn
                      heartbeater_master
+                     ~worker_id:worker
                  in
                  `Keep_going
                | Connection_closed { connection_timeout = _ } -> return `Shutdown
@@ -2205,12 +2342,9 @@ module Make (S : Worker_spec) = struct
   ;;
 
   let shutdown_impl =
-    Rpc.One_way.implement
-      Shutdown_rpc.rpc
-      (fun _conn_state () ->
-        [%log.info_string "Rpc_parallel: Got shutdown rpc... Shutting down."];
-        Shutdown.shutdown 0)
-      ~on_exception:Close_connection
+    Rpc.Implementation.lift
+      Shutdown_rpc.implementation
+      ~f:(fun (_ : (_, _) Utils.Internal_connection_state.t) -> ())
   ;;
 
   let close_server_impl =
@@ -2423,7 +2557,7 @@ module Expert = struct
       { Worker_env.config; maybe_release_daemon }
   ;;
 
-  let start_worker_server_exn backend worker_env =
+  let start_worker_server_exn ?propagate_shutdown_to_workers backend worker_env =
     let rpc_settings = Worker_env.config worker_env |> Worker_config.app_rpc_settings in
     let backend_settings =
       Worker_env.config worker_env |> Worker_config.backend_settings
@@ -2432,7 +2566,11 @@ module Expert = struct
       Worker_env.config worker_env |> Worker_config.worker_command_args
     in
     let backend_and_settings = Backend.Settings.with_backend backend_settings backend in
-    init_master_state backend_and_settings ~rpc_settings ~worker_command_args;
+    init_master_state
+      ?propagate_shutdown_to_workers
+      backend_and_settings
+      ~rpc_settings
+      ~worker_command_args;
     worker_main backend_settings ~worker_env
   ;;
 
@@ -2441,6 +2579,7 @@ module Expert = struct
     ?rpc_buffer_age_limit
     ?rpc_handshake_timeout
     ?rpc_heartbeat_config
+    ?propagate_shutdown_to_workers
     ?(pass_name = true)
     backend_and_settings
     ~worker_command_args
@@ -2457,6 +2596,7 @@ module Expert = struct
           ~heartbeat_config:rpc_heartbeat_config
       in
       init_master_state
+        ?propagate_shutdown_to_workers
         backend_and_settings
         ~rpc_settings
         ~worker_command_args:(User_supplied { args = worker_command_args; pass_name })
@@ -2513,6 +2653,7 @@ let start_app
   ?rpc_buffer_age_limit
   ?rpc_handshake_timeout
   ?rpc_heartbeat_config
+  ?propagate_shutdown_to_workers
   ?when_parsing_succeeds
   ?complete_subcommands
   ?add_validate_parsing_flag
@@ -2523,7 +2664,11 @@ let start_app
   match Utils.whoami () with
   | `Worker ->
     let worker_env = Expert.worker_init_before_async_exn () in
+    (* Pass [propagate_shutdown_to_workers] here too so that a worker that is itself a
+       master (i.e. it spawned its own workers) pokes its children when it is told to shut
+       down. *)
     Expert.start_worker_server_exn
+      ?propagate_shutdown_to_workers
       (Backend_and_settings.backend backend_and_settings)
       worker_env;
     never_returns (Scheduler.go ())
@@ -2536,6 +2681,7 @@ let start_app
         ~heartbeat_config:rpc_heartbeat_config
     in
     init_master_state
+      ?propagate_shutdown_to_workers
       backend_and_settings
       ~rpc_settings
       ~worker_command_args:Add_master_pid;
